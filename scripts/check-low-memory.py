@@ -2,9 +2,10 @@
 """No driver may use a fixed address of memory that the kernel hands out.
 
 macOS gets what the UEFI memory map calls free below 4 GiB, less board.toml's owned_memory_outside_reserved. A driver that writes to a
-fixed place in there writes into somebody's page. This finds every page-aligned address of that memory in the drivers' sources; one that
-is not a buffer is listed below with what it is.
+fixed place in there writes into somebody's page. Scan for page-aligned hexadecimal literals in driver sources. This cannot detect computed
+addresses or prove firmware and DMA ownership. Known non-buffer literals are documented below.
 """
+import argparse
 from pathlib import Path
 import re
 import sys
@@ -25,43 +26,28 @@ NOT_BUFFERS = {
 }
 
 
-def handed_out():
-    """Ranges below 4 GiB that the kernel takes, and the reserved ones."""
-    free = [(int(m[1], 16), int(m[2], 16)) for m in
-            re.finditer(r'\{"[^"]+"\s*,\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),\s*AddMem,[^}]*\b(?:Conv|BsData)\b', MAP.read_text())]
-    board = liuqin_variant.board_for(ROOT, RAM)
-
-    def find(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == 'owned_memory_outside_reserved':
-                    yield from value
-                else:
-                    yield from find(value)
-    kept = [tuple(int(part, 16) for part in item.split(':')) for item in find(board)]
-    points = sorted({edge for base, size in free + kept for edge in (base, base + size) if edge <= 1 << 32})
-    result = []
-    for low, high in zip(points, points[1:]):
-        inside = lambda ranges: any(base <= low and high <= base + size for base, size in ranges)
-        if inside(free) and not inside(kept):
-            result.append((low, high))
-    return result
-
-
 def main():
-    ranges, errors, used = handed_out(), [], set()
-    if not ranges and RAM == '8':      # its memory map keeps all of the low bank
-        print('no memory below 4 GiB is handed out')
-        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--experimental-8gb', action='store_true',
+                        help='expect the optional low DDR patch; does not apply it')
+    args = parser.parse_args()
+    rows = liuqin_variant.memory_map_rows(MAP)
+    board = liuqin_variant.board_for(ROOT, RAM)
+    try:
+        ranges = liuqin_variant.low_memory_ranges(rows, board, RAM, args.experimental_8gb)
+    except ValueError as error:
+        sys.exit(str(error))
     if not ranges:
-        sys.exit('no memory below 4 GiB is handed out: the memory map or board.toml was not understood')
+        print('handed out below 4 GiB: none (0 MiB)')
+        return
+    errors, used = [], set()
     for folder in SOURCES:
         for path in sorted((ROOT / folder).rglob('*')):
             name = path.relative_to(ROOT).as_posix()
             if path.suffix not in ('.c', '.cpp', '.h', '.hpp', '.inc') or '/tests/' in name or name.endswith(('Tests.c', 'Tests.cpp')):
                 continue
             text = re.sub(r'//[^\n]*|/\*.*?\*/', lambda m: '\n' * m[0].count('\n'), path.read_text(errors='replace'), flags=re.S)
-            for match in re.finditer(r'\b0x([0-9a-fA-F]{8})(?:u|U)?(?:l|L){0,2}\b', text):
+            for match in re.finditer(r'\b0[xX]0*([0-9a-fA-F]{8})(?:u|U)?(?:l|L){0,2}\b', text):
                 value = int(match[1], 16)
                 if value & 0xfff or not any(low <= value < high for low, high in ranges):
                     continue
@@ -75,7 +61,7 @@ def main():
           f' ({sum(high - low for low, high in ranges) >> 20} MiB)')
     if errors:
         sys.exit('\n'.join(errors))
-    print('no driver uses a fixed address in it')
+    print('no unlisted page-aligned address literal found in driver sources')
 
 
 main()

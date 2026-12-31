@@ -12,6 +12,7 @@ here: the installer finds the panel and the storage on the tablet itself.
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tomllib
@@ -64,6 +65,75 @@ def memory_map_path(repo=REPO, ram_gb=None):
     if ram_gb == '8':
         return repo / 'variants/8gb/MemoryMapLib.c'
     return repo / MEMORY_MAP
+
+
+def memory_map_rows(path):
+    """Read active MemoryMapLib initializers as (name, base, size, attributes)."""
+    source = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', path.read_text(), flags=re.S)
+    table = re.search(r'gMemoryDescriptor\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;', source, re.S)
+    if not table:
+        raise SystemExit(f'{path}: missing memory descriptor array')
+    # Reject unfamiliar initializers instead of silently skipping a reservation.
+    row = re.compile(r'\{\s*"([^"]+)"\s*,\s*(0x[\da-fA-F]+)\s*,\s*(0x[\da-fA-F]+)\s*,'
+                     r'\s*(\w+\s*,\s*\w+\s*,\s*\w+\s*,\s*\w+\s*,\s*\w+)\s*\}')
+    if row.sub('', table[1]).replace(',', '').strip():
+        raise SystemExit(f'{path}: unsupported memory descriptor syntax')
+    return [(m[1], int(m[2], 16), int(m[3], 16), tuple(a.strip() for a in m[4].split(',')))
+            for m in row.finditer(table[1])]
+
+
+# End-exclusive ranges observed on one 8 GB + 128 GB CSOT tablet.
+LOW_8GB = [
+    ('HLOS Modem', 0x8bc00000, 0x9ee00000),
+    ('HLOS Extra', 0xbb000000, 0xc0000000),
+    ('HLOS Middle', 0xc0000000, 0xe0000000),
+    ('HLOS Low', 0xe5700000, 0xe8800000),
+    ('HLOS High', 0xf1400000, 0xf8000000),
+]
+
+
+def low_memory_ranges(rows, board, ram_gb, experimental=False):
+    """Check the UEFI inputs before exclusions and the resulting low page ranges."""
+    if experimental and ram_gb != '8':
+        raise ValueError('experimental low DDR requires LIUQIN_RAM_GB=8')
+    if ram_gb == '8':
+        # Check the flanking PIL reservations too: clipping can mask a shifted boundary.
+        pil = ('AddMem', 'MEM_RES', 'UNCACHEABLE', 'Reserv', 'UNCACHED_UNBUFFERED_XN')
+        reserved = ('AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Reserv', 'WRITE_BACK_XN')
+        free_ddr = ('AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Conv', 'WRITE_BACK_XN')
+        expected = [
+            ('PIL Reserved', 0x85200000, 0xa1400000, pil),
+            ('OEM VM', 0xbb000000, 0xc0000000, reserved),
+            ('MTE Reserved', 0xc0000000, 0xe0000000, reserved),
+        ]
+        if experimental:
+            expected = [('PIL Reserved', 0x85200000, 0x8bc00000, pil),
+                        ('PIL Reserved 2', 0x9ee00000, 0xa1400000, pil)]
+            expected += [(name, start, end, free_ddr) for name, start, end in LOW_8GB]
+        windows = [(0x85200000, 0xa1400000), (0xbb000000, 0xe0000000),
+                   (0xe5700000, 0xe8800000), (0xf1400000, 0xf8000000)]
+        actual = [(name, a, a + size, attrs) for name, a, size, attrs in rows
+                  if any(a < end and a + size > start for start, end in windows)]
+        if sorted(actual) != sorted(expected):
+            raise ValueError(f'unexpected 8 GB low memory descriptors: {actual}')
+
+    free = [(a, a + size) for _, a, size, attrs in rows
+            if attrs[0] == 'AddMem' and attrs[3] in ('Conv', 'BsData')]
+    kept = []
+    for item in board['payload']['adt']['owned_memory_outside_reserved']:
+        a, size = (int(part, 16) for part in item.split(':'))
+        kept.append((a, a + size))
+    points = sorted({min(edge, 1 << 32) for pair in free + kept for edge in pair})
+    ranges = [(lo, hi) for lo, hi in zip(points, points[1:])
+              if any(a <= lo and hi <= b for a, b in free)
+              and not any(a <= lo and hi <= b for a, b in kept)]
+    if ram_gb == '8':
+        wanted = [(a, b) for _, a, b in LOW_8GB] if experimental else []
+        if ranges != wanted:
+            raise ValueError(f'unexpected 8 GB low memory ranges: {ranges}')
+    elif not ranges:
+        raise ValueError('no memory below 4 GiB is handed out: check memory map and board.toml')
+    return ranges
 
 
 def touch_firmware_path(repo=REPO, ram_gb=None):

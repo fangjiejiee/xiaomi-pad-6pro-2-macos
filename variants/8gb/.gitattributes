@@ -1,0 +1,2 @@
+# A CRLF blank context line is not a valid input to git apply.
+experimental-low-ddr.patch text eol=lf

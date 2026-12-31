@@ -8,6 +8,8 @@ import re
 import subprocess
 import tomllib
 
+from liuqin_variant import low_memory_ranges, memory_map_path, memory_map_rows
+
 UEFI = Path(os.environ.get('UNIXNU_UEFI') or 'uefi-sheng')
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or '.')
 PLATFORM = UEFI / 'Platforms/Xiaomi/liuqinPkg'
@@ -53,16 +55,22 @@ def main():
                     errors.append(f'exported node has an interrupts property: {path}')
     else:
         errors.append(f'missing DTB: {DTB}')
-    memory_source = (PLATFORM / 'Library/MemoryMapLib/MemoryMapLib.c').read_text()
-    rows = [(m.group(1), int(m.group(2), 16), int(m.group(3), 16), m.group(4))
-            for m in re.finditer(r'\{"([^"]+)"\s*,\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),([^}]+)\}', memory_source)]
+    rows = memory_map_rows(PLATFORM / 'Library/MemoryMapLib/MemoryMapLib.c')
     if not rows or len(rows) > 128:
         errors.append('empty memory map or descriptor capacity exceeded')
     ram_gb = str(BOARD.get('firmware', {}).get('defines', {}).get('LIUQIN_RAM_GB', '12'))
     required = reservations.copy()
     if ram_gb == '8':
-        # DarwinFlush took a synchronous external abort here on an 8 GB + 128 GB CSOT tablet.
-        required.append(('DarwinFlush fault page at 0x839700000', 0x839700000, 4096))
+        source = memory_map_rows(memory_map_path(DEVICE, ram_gb))
+        if source != rows:
+            errors.append('staged UEFI memory map differs from the 8 GB variant')
+        experimental = any(name == 'HLOS Modem' for name, *_ in source)
+        try:
+            low_memory_ranges(rows, BOARD, ram_gb, experimental)
+        except ValueError as error:
+            errors.append(str(error))
+        # Keep the entire tested reservation, including the DarwinFlush fault at 0x839700000.
+        required.append(('8 GB high DRAM before High Main', 0x837400000, 0x08c00000))
     for name, base, size in required:
         end = base + size
         overlapping = [(row_name, a, s, attrs) for row_name, a, s, attrs in rows
@@ -79,7 +87,7 @@ def main():
         # Normal reservations must sit entirely in EfiReservedMemoryType descriptors.
         # ramoops spans the two BootServicesData descriptors of the UEFI FD window
         # (FD Reserved + UEFI FD); that overlap is intentional and checked separately.
-        reserved = all(re.search(r'\bReserv\b', attrs) for _, _, _, attrs in overlapping)
+        reserved = all(attrs[0] == 'AddMem' and attrs[3] == 'Reserv' for _, _, _, attrs in overlapping)
         ramoops_fd = (name.startswith('ramoops') and
                       all(row_name in ('FD Reserved', 'UEFI FD') for row_name, _, _, _ in overlapping))
         if not (reserved or ramoops_fd):
