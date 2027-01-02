@@ -586,9 +586,9 @@ extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
 static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!sheng_fp_status_text) return ENOTSUP;
-  char text[256];
+  char text[512];
   const int n = sheng_fp_status_text(text, sizeof text);
-  if (n <= 0) return ENOTSUP;
+  if (n <= 0 || (size_t)n >= sizeof text) return ENOTSUP;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 static const char d_fp_status[] BDE_DC = "Read-only FPC1020 fingerprint hardware and QSEE channel status";
