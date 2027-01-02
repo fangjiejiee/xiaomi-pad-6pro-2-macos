@@ -433,6 +433,43 @@ static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS au
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             d_chg_diag);
 
+// The pen on the tablet's side as the charging firmware tells it (ShengBattery.cpp); MiPadTools reads state and percent (status/profile.json5).
+extern volatile int32_t native_pen_dock[12] __attribute__((weak_import));
+static int unixnu_pen_battery SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_pen_dock) return ENOTSUP;
+  static const char f_dock[] BDE_DC =
+    "pen: state=%d percent=%d near=%d read=%d silent=%d valid=%x address=%d hall=%d/%d charge=%d current=%d power=%d\n";
+  const volatile int32_t *p = native_pen_dock;
+  char text[256];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  snprintf(text, sizeof text, f_dock, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
+#pragma clang diagnostic pop
+  return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static const char d_pen_battery[] BDE_DC = "The pen on the tablet's side: state 0 away, 1 there, 2 charging, 3 full; its last known charge in percent";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_battery, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pen_battery, "A",
+            d_pen_battery);
+
+// For userland/pen, which pairs the pen on the tablet's side: its Bluetooth address, and whether one is connected (LiuqinPenButtons.cpp).
+extern volatile uint64_t native_pen_address __attribute__((weak_import));
+extern volatile uint32_t native_pen_buttons[8] __attribute__((weak_import));
+static int unixnu_pen_address SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_pen_address) return ENOTSUP;
+  static const char f_address[] BDE_DC = "connected=%u address=%llx\n";
+  char text[64];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  snprintf(text, sizeof text, f_address, &native_pen_buttons ? native_pen_buttons[0] : 0u, (unsigned long long)native_pen_address);
+#pragma clang diagnostic pop
+  return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static const char d_pen_address[] BDE_DC = "The Bluetooth address of the pen on the tablet's side, 0 without one; whether a pen is connected";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_address, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pen_address, "A",
+            d_pen_address);
+
 // What the board's properties from 120 on read when the second gauge's mark was looked for (ShengChargeAuth.h), and by how many numbers
 // this firmware has moved it: "moved=3 120:58 121:58 ...", "-" for one that gave no answer.
 static int unixnu_gauge_numbers SYSCTL_HANDLER_ARGS {
@@ -623,6 +660,8 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+extern volatile uint32_t native_pen_stats[16] __attribute__((weak_import));   // LiuqinPen.cpp
+extern volatile uint32_t native_pen_buttons[8] __attribute__((weak_import));   // LiuqinPenButtons.cpp
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -1665,6 +1704,18 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
            &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
+  }
+  if (&native_pen_stats) {
+    static const char f_pen[] BL_DC_STR =
+      "[pen] scan=%u/%u near=%u touch=%u left=%u/%u id=%u bad=%u max=%u sent=%u err=0x%x sum=%u last=%08x%08x%08x%08x\n";
+    uint32_t v[16];
+    for (unsigned i = 0; i < 16; ++i) v[i] = native_pen_stats[i];
+    DD_PUT(f_pen, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+  }
+  if (&native_pen_buttons) {
+    static const char f_pen_keys[] BL_DC_STR = "[pen keys] connected=%u id=%08x reports=%u/%u lower=%u upper=%u held=%x refused=%u\n";
+    const volatile uint32_t *k = native_pen_buttons;
+    DD_PUT(f_pen_keys, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
   }
 #pragma clang diagnostic pop
   text[len] = 0;

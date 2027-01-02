@@ -29,6 +29,7 @@ import subprocess
 import sys
 
 import liuqin_osk
+import liuqin_pen
 from liuqin_wifi_sources import prepare_shared, run_shared
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -87,6 +88,7 @@ setting('org.unixnu.airdrop-codes', 'com.apple.Sharing', 'PINPairingAirDrop', 'f
 # loginwindow is told about reopening applications. The owner wants the desktop alone.
 setting('org.unixnu.finder-windows', 'com.apple.finder', 'ApplePersistenceIgnoreState', 'true')
 liuqin_osk.stage(out, out / 'bin', out / 'daemons', args.page_size)
+liuqin_pen.stage(out, out / 'bin', out / 'daemons', args.page_size)
 status = os.environ.get('LIUQIN_STATUS_APP')
 if status:
     folder = Path(__file__).resolve().parents[1] / 'status'
