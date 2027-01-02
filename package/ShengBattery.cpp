@@ -79,6 +79,10 @@ extern "C" {volatile int32_t native_charger_stats[16];}
 // end, [42] how often one that stayed at its lowest current was begun once more, [43] the level of the current limit the firmware holds,
 // [44] by how much this firmware's numbers from 119 on have moved (-1 not known)
 extern "C" {volatile int32_t native_charger_auth_stats[45];}
+// The pen on the tablet's side (ShengBattmgr.h): [0] state (0 away, 1 there, 2 charging, 3 full), [1] the last known charge, percent, -1
+// none, [2] a magnet is near, [3] readings, [4] readings in a row without an answer, [5] which of these were read: [6] whether the pen told
+// its address, [7] and [8] the hall sensors, [9] charge as read, [10] the coil's current, [11] state of the charging
+extern "C" {volatile int32_t native_pen_dock[12] = {0, -1};}
 // What the board's properties from 120 on read when that was found out (ShengChargeAuth.h).
 extern "C" {volatile int32_t native_gauge_numbers[ChargeNumbersCount];}
 
@@ -294,7 +298,7 @@ class ShengBattery : public IOPMPowerSource {
 
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.pen_in_flight) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_charge_auth_guard(&auth, chargeNowMs(), out);
         // The firmware keeps one challenge at a time: no other request comes between it and its answer.
@@ -541,7 +545,24 @@ class ShengBattery : public IOPMPowerSource {
                   auth.gauge_verified, auth.blocked, auth.battery_hundredths, auth.connector_tenths);
         toldPermission = permission; toldAdapter = adapter;
     }
+    // Not in the middle of a reading. The pen's address itself stays in here.
+    void pen() {
+        if (bm.pen_due) return;
+        ShengPenSnapshot s;
+        sheng_battmgr_pen(&bm, &s);
+        if (s.state != native_pen_dock[0])
+            IOLog("liuqin battery: pen %s, %d %%\n", s.state == PenCharging ? "charging" : s.state == PenFull ? "full" : s.state == PenIdle ? "there, not charging" : "away", s.percent);
+        native_pen_dock[1] = s.percent;
+        native_pen_dock[2] = s.near_magnet;
+        native_pen_dock[3] = (int32_t)bm.pen_cycles;
+        native_pen_dock[4] = bm.pen_strikes;
+        native_pen_dock[5] = bm.pen_valid;
+        native_pen_dock[6] = bm.pen_value[PenMacLow] != 0 || bm.pen_value[PenMacHigh] != 0;
+        for (unsigned i = PenHall3; i < PenFields; ++i) native_pen_dock[7 + i - PenHall3] = bm.pen_value[i];
+        __atomic_store_n(&native_pen_dock[0], s.state, __ATOMIC_RELEASE);
+    }
     void handle(int result) {
+        pen();
         if (!bm.in_flight && auth.moved > 0) bm.moved = (uint8_t)auth.moved;
         if (result == BmCycleDone) {
             publish();
@@ -571,6 +592,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
+                self->pen();
             }
             const bool before = self->wasUp;
             self->wasUp = up;
@@ -590,6 +612,7 @@ class ShengBattery : public IOPMPowerSource {
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout(); self->panTimer->cancelTimeout();
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                self->pen();
                 sheng_charge_auth_init(&self->auth, self->chargeMode ? &kChargeCrypto : nullptr, allowedChargers(self->chargeMode));
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -757,6 +780,9 @@ extern "C" int sheng_battery_fast_charge(int set, int value) {
     if (IOInterruptEventSource *inbox = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE)) inbox->interruptOccurred(nullptr, nullptr, 0);
     return value;
 }
+
+// Whether a pen lies on the tablet's side (LiuqinPen.cpp).
+extern "C" bool sheng_battery_pen_docked(void) {return __atomic_load_n(&native_pen_dock[0], __ATOMIC_ACQUIRE) != PenAway;}
 
 // The system goes to sleep (LiuqinSleep.cpp): nobody watches the temperatures then, so the firmware is told first to end a fast charge. It
 // does so by itself, within a minute, and charges on with 2 A. Waits until it has been told, three seconds at most. After the wake the

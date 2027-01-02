@@ -433,6 +433,25 @@ static const char d_chg_diag[] BDE_DC = "Read-only battery, charger and MiPPS au
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
             d_chg_diag);
 
+// The pen on the tablet's side as the charging firmware tells it (ShengBattery.cpp); MiPadTools reads state and percent (status/profile.json5).
+extern volatile int32_t native_pen_dock[12] __attribute__((weak_import));
+static int unixnu_pen_battery SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_pen_dock) return ENOTSUP;
+  static const char f_dock[] BDE_DC =
+    "pen: state=%d percent=%d near=%d read=%d silent=%d valid=%x address=%d hall=%d/%d charge=%d current=%d power=%d\n";
+  const volatile int32_t *p = native_pen_dock;
+  char text[256];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  snprintf(text, sizeof text, f_dock, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
+#pragma clang diagnostic pop
+  return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+static const char d_pen_battery[] BDE_DC = "The pen on the tablet's side: state 0 away, 1 there, 2 charging, 3 full; its last known charge in percent";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_battery, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pen_battery, "A",
+            d_pen_battery);
+
 // What the board's properties from 120 on read when the second gauge's mark was looked for (ShengChargeAuth.h), and by how many numbers
 // this firmware has moved it: "moved=3 120:58 121:58 ...", "-" for one that gave no answer.
 static int unixnu_gauge_numbers SYSCTL_HANDLER_ARGS {
