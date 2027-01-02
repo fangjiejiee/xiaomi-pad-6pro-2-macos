@@ -20,6 +20,10 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+// LiuqinPen.cpp: the pen as a graphics tablet.
+extern "C" void liuqin_pen_static_init(void) __asm__("__GLOBAL__sub_I_LiuqinPen.cpp");
+extern "C" IOService *liuqin_pen_allocate(void);
+extern "C" void liuqin_pen_publish(IOService *device);
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -206,6 +210,12 @@ static void hidTickleUserActivity(void) {
     }
 }
 #endif
+// LiuqinPen.cpp: an event of the pen keeps the display on, as a finger does.
+void native_hid_pen_activity(void) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    hidTickleUserActivity();
+#endif
+}
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
     if(event==6 && native_touch_report_ring) {
@@ -243,7 +253,7 @@ void native_hid_input_probe(void) {
         if(resource && sendHome==1 && native_hid_class_sizes[4]==208) {
             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
             if(handle) {
-                native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
+                native_hid_static_init();liuqin_pen_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
                 if(!native_hid_input_meta_status) {
                     IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
@@ -270,6 +280,18 @@ void native_hid_input_probe(void) {
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                         IOLog("[hid] touch digitizer %s\n",touchStarted?"published":"did not start");
                     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned penWanted=1;
+                    PE_parse_boot_argn("touch-pen",&penWanted,sizeof(penWanted));
+                    if(started && penWanted && PE_parse_boot_argn("touch-hid",&touchHid,sizeof(touchHid)) && touchHid==1) {
+                        IOService *pen=liuqin_pen_allocate();
+                        const bool penAttached=pen && pen->init() && pen->attach(resource);
+                        const bool penStarted=penAttached && pen->start(resource);
+                        if(penStarted)liuqin_pen_publish(pen);
+                        else if(pen){if(penAttached)pen->detach(resource);OSSafeReleaseNULL(pen);}
+                        IOLog("[hid] pen %s\n",penStarted?"published":"did not start");
+                    }
+#endif
                     if(started && split!=1) {
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);

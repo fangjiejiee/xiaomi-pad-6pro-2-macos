@@ -34,7 +34,15 @@ extern const uint8_t native_touch_firmware_tm[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_tm_size __attribute__((weak_import));
 // KeyboardProbe.cpp: 1 while the keyboard cover is closed over the screen (TouchLid.h).
 extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
+// GopFramebuffer: 1 while the panel is off.
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+// LiuqinPen.cpp, called by the touch thread alone.
+extern volatile uint32_t native_pen_stats[16];
+bool liuqin_pen_frame(const uint8_t *bytes, unsigned xMax, unsigned yMax, uint64_t nowMs);
+bool liuqin_pen_expire(uint64_t nowMs);
+void liuqin_pen_leave(void);
 }
+#include "LiuqinPen.h"
 
 extern "C" {
 char native_touch_rows[4][120];
@@ -796,6 +804,38 @@ static void armSpiEngineIrq(Session &s) {
     native_touch_spi_wait[0] = 1;
 }
 
+// Turns the pen's scan on: 7b 01 in the host command's place, which the firmware clears when it has taken it
+// (jcs66/UniXNU-liuqin-ipados27, enablePen). The controller must run.
+static bool enablePen(Session &s, liuqinpen::PenScan &scan) {
+    if (!scan.wanted) return false;
+    const uint32_t events = s.chip.map->event_buf;
+    uint8_t state = 0, answer = 0xff;
+    for (unsigned i = 0; i < 30; ++i) {
+        if (!nvt_read(&s.chip, events + 0x60, &state, 1) && state >= 0xa3 && state <= 0xaf) break;
+        IOSleep(10);
+    }
+    IOSleep(35);
+    bool taken = false;
+    unsigned tries = 0;
+    while (!taken && tries < 3) {
+        ++tries;
+        const uint8_t command[2] = {0x7b, 0x01};
+        if (!nvt_write(&s.chip, events + NVT_EVENT_HOST_CMD, command, sizeof command)) {
+            for (unsigned poll = 0; poll < 20 && !taken; ++poll) {
+                IOSleep(10);
+                if (nvt_read(&s.chip, events + NVT_EVENT_HOST_CMD, &answer, 1)) break;
+                taken = answer == 0;
+            }
+        }
+        if (!taken) IOSleep(35);
+    }
+    scan.answered(taken);
+    native_pen_stats[0] = taken ? 1 : scan.wanted ? 2 : 3;
+    native_pen_stats[1] = tries;
+    IOLog("liuqin pen: scan %s after %u tries, state %02x answer %02x\n", taken ? "on" : scan.wanted ? "not taken" : "given up", tries, state, answer);
+    return taken;
+}
+
 static void touchThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(),"touch");
     Session *s = static_cast<Session *>(IOMallocType(Session));
@@ -934,6 +974,11 @@ static void touchThread(void *, wait_result_t) {
         unsigned pollOnly = 0;
         PE_parse_boot_argn("touch-poll", &pollOnly, sizeof pollOnly);
         initPathTrace();
+        liuqinpen::PenScan penScan;
+        unsigned penWanted = 1;
+        PE_parse_boot_argn("touch-pen", &penWanted, sizeof penWanted);
+        penScan.wanted = penWanted != 0;
+        enablePen(*s, penScan);
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         armSpiEngineIrq(*s);
         IOLog("liuqin touch: ready fw=%s ver=0x%02x pid=0x%04x %ux%u abs=%ux%u bit16=%u irq=%u\n",
@@ -942,10 +987,14 @@ static void touchThread(void *, wait_result_t) {
         unsigned prevCount = 0;
         uint64_t liftGuardTicks = 0;
         nanoseconds_to_absolutetime(50000000ull, &liftGuardTicks);   // 50 ms safety poll while fingers are down
-        // NT36532 hardware coordinate packet at event_buf: 65 bytes (10 fingers x 6 bytes + 5 trailer bytes).
+        uint64_t penCheckTicks = 0;
+        nanoseconds_to_absolutetime(1000000000ull, &penCheckTicks);   // whether the panel was off: the pen's scan is then asked for again
+        bool penNear = false, panelWasOff = false;
+        liuqinpen::PalmHold palm;
+        // NT36532 hardware coordinate packet at event_buf: 65 bytes (10 fingers x 6 bytes + 5 trailer bytes), then 14 of the pen.
         // nvt_read() strips the SPI address+dummy bytes, so slot i sits at pkt[6*i] (offset 0, not 1).
-        constexpr size_t kCoordPacketLen = 65;
-        uint8_t pkt[kCoordPacketLen] = {};
+        constexpr size_t kCoordPacketLen = liuqinpen::kOffset + liuqinpen::kBytes;
+        uint8_t pkt[kCoordPacketLen] = {}, penBefore[liuqinpen::kBytes] = {};
         struct touch_reload reload = {};
         const auto firmwareAlive = [&]() {
             // NT36532 event buffer: reset-state byte at +0x60 (0xa0..0xaf while running) and firmware
@@ -961,6 +1010,8 @@ static void touchThread(void *, wait_result_t) {
             const nvt_contact none[1] = {};
             if (prevCount) publish(0, none);
             native_touch_contacts = prevCount = 0;
+            liuqin_pen_leave();
+            penNear = false;
             const bool lidOpen = why == TouchReloadLid;
             const uint64_t from = touchTicks();
             // Closing and opening the cover does not necessarily reset the TDDI. If its firmware is
@@ -973,6 +1024,7 @@ static void touchThread(void *, wait_result_t) {
                     uint64_t ns = 0;
                     absolutetime_to_nanoseconds(touchTicks() - from, &ns);
                     IOLog("liuqin touch: firmware kept, %s: alive after %u ms\n", names[why], (unsigned)(ns / 1000000));
+                    enablePen(*s, penScan);
                     return true;
                 }
             }
@@ -1005,7 +1057,14 @@ static void touchThread(void *, wait_result_t) {
                       s->chip.dl_reset_state[0], s->chip.dl_reset_state[1], s->chip.dl_reset_state[2],
                       s->chip.dl_reset_state[3], s->chip.dl_reset_state[4]);
             }
-            return rc == 0;
+            if (rc) return false;
+            if (why == TouchReloadEmpty) {
+                penScan.loadedForEmptyFrames();
+                if (!penScan.wanted && native_pen_stats[0] == 1) IOLog("liuqin pen: given up, only empty frames with its scan on\n");
+            }
+            native_pen_stats[0] = penScan.wanted || !penWanted ? 0 : 3;   // the load turned it off
+            enablePen(*s, penScan);
+            return true;
         };
         // A failed reload used to leave the thread blocked on gTouchIrqEvents forever: a dead
         // controller cannot raise that interrupt, so cooling never got a second chance. Retry
@@ -1042,22 +1101,34 @@ static void touchThread(void *, wait_result_t) {
                 }
                 continue;
             }
+            bool announced = false;
             if (irqArmed) {
                 uint64_t waitDeadline = 0;
                 if (reloadRetryPending) waitDeadline = reloadRetryAt;
-                else if (prevCount > 0) waitDeadline = mach_absolute_time() + liftGuardTicks;
+                else if (prevCount > 0 || penNear || palm.held) waitDeadline = mach_absolute_time() + liftGuardTicks;
+                else if (penScan.wanted) waitDeadline = mach_absolute_time() + penCheckTicks;
                 if (waitDeadline) assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, waitDeadline);
                 else assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
-                seen = gTouchIrqEvents;
+                const uint32_t now = gTouchIrqEvents;
+                announced = now != seen;
+                seen = now;
                 if (reloadRetryPending && touchTicks() >= reloadRetryAt) continue;
             }
+            if (penScan.wanted && &native_legacy_panel_off) {
+                const bool off = __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
+                const bool lit = panelWasOff && !off;
+                panelWasOff = off;
+                if (lit && !reloadRetryPending && !reload.closed) enablePen(*s, penScan);
+            }
+            if (irqArmed && !announced && !prevCount && !penNear && !palm.held) continue;   // nothing to read: a check, or a retry still to come
             native_touch_cost[0] = native_touch_cost[0] + 1;
             native_touch_loop_step = 1;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             if (&native_keyboard_lid_closed) {
                 const bool closed = touch_lid_closed_word(__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE));
+                if (closed && penNear) {liuqin_pen_leave(); penNear = false;}
                 if (const auto why = touch_reload_lid(&reload, closed); why != TouchKeep) {
                     if (!loadAgain(why)) scheduleReloadRetry(why);
                     else { reloadRetryPending = false; reloadRetryStage = 0; }
@@ -1124,7 +1195,21 @@ static void touchThread(void *, wait_result_t) {
                 out[n].weight = 100;
                 ++n;
             }
-            if (const auto why = touch_reload_frame(&reload, pkt, n); why != TouchKeep) {
+            // The pen's bytes stay in the buffer after its last frame, so only an announced frame (polled: a changed one) has news of it.
+            if (penScan.wanted && !reload.closed) {
+                const uint8_t *pen = pkt + liuqinpen::kOffset;
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+                bool broken = true;      // the reset and watchdog patterns of TouchReload.h fill the whole frame
+                for (unsigned q = 0; q < 6; ++q) broken &= pkt[q] == 0x77 || pkt[q] == 0xfd || pkt[q] == 0xfe;
+                if (!broken && (irqArmed ? announced : memcmp(pen, penBefore, sizeof penBefore) != 0)) liuqin_pen_frame(pen, absXMax, absYMax, ns / 1000000);
+                memcpy(penBefore, pen, sizeof penBefore);
+                penNear = liuqin_pen_expire(ns / 1000000);
+            }
+            const unsigned onGlass = n + (penNear ? 1u : 0u);
+            if (onGlass) penScan.seen();
+            if (palm.blocks(penNear, n)) n = 0;
+            if (const auto why = touch_reload_frame(&reload, pkt, onGlass); why != TouchKeep) {
                 ++s->bad;
                 if (!loadAgain(why)) scheduleReloadRetry(why);
                 else { reloadRetryPending = false; reloadRetryStage = 0; }
