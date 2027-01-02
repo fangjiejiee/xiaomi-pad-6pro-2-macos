@@ -313,7 +313,7 @@ class Installer:
         elif storage.macos:
             items.append(dict(id='android', kind='danger', title='把空间还给安卓', text='删除 macOS 和它的全部文件。这里没有安卓的启动镜像，接着要用电脑刷小米的官方线刷包。'))
         items.append(dict(id='power', title='重新启动或关机', text='什么都不改。'))
-        text = text if lacks else 'macOS 和安卓都在这台平板上。' if installed and present.android else 'macOS 已经装在这台平板上。' if installed else \
+        text = text if lacks else 'macOS 和安卓都在这台平板上。' if installed and present.android and storage.userdata else 'macOS 已经装在这台平板上。' if installed else \
             '平板的存储可以分成两份，安卓和 macOS 各用一份，每次开机都可以选进哪个；也可以只装 macOS。'
         note = f'安装程序 {pack.version if pack else present.about.get("version", "")}  ·  {tablet.model}' + ('（社区适配）' if tablet.model.community and not lacks else '')
         choice = self.ui.choose('没有适合这台平板的版本' if lacks else '你想做什么？', text, items, note=note)
@@ -541,14 +541,14 @@ class Installer:
         self.network()
         if android_gib == 0:
             space = f'只安装 macOS（单系统），全部 {room} GB 给 macOS，不给安卓留空间。'
-            lost = '安卓的启动部分和平板上的全部数据'
+            lost = '安卓和平板上的全部数据'
         else:
             space = f'安卓 {android_gib} GB，macOS {room - android_gib} GB。'
             lost = '安卓里的全部数据' if not tablet.mounted_macos() and not tablet.macos_in_userdata() else '安卓和现在这个 macOS 里的全部数据'
         self.rehearse(settings, (room - android_gib) * GIB)
         region = seedcfg.REGIONS[settings['region']]['title']
         self.ui.choose('最后确认', f'{space}\n管理员账户 {settings["user"]}，语言和地区 {region}。\n{lost}都会清空，照片、文件和软件都找不回来。'
-                       + ('' if android_gib else '\n以后想用回安卓，要用电脑刷小米的官方线刷包。'),
+                       + ('' if android_gib else '\n以后想用回安卓，在安装程序里点“恢复安卓”。' if tablet.present.android else '\n以后想用回安卓，要用电脑刷小米的官方线刷包。'),
                        [dict(id='go', kind='danger', title='清空并安装', text='下载约 14 GB，时间主要看网速。')], back=True)
         self.do_install(android_gib, settings)
 
@@ -653,9 +653,11 @@ class Installer:
             volume = self.pack.volume(lambda start, length: self.fetch(start, length, count), folder)
         touch = self.tablet.model.touch
         installer = bootimage.environment(self.pack, INITRD.read_bytes(), touch) if INITRD.exists() else None
-        android = self.tablet.present.android if self.tablet.storage.userdata else None
+        # With 0 GB for Android its boot image stays for the charging screen only: without userdata there is no Android to choose.
+        android = self.tablet.present.android
+        charger_only = android is not None and not self.tablet.storage.userdata
         return bootimage.build(self.pack, volume, blob, number, android, installer, touch,
-                               lambda done, total: work.report(total + 2 * done, 3 * total))
+                               lambda done, total: work.report(total + 2 * done, 3 * total), charger_only=charger_only)
 
     def write_boot(self, image, work):
         tablet = self.tablet
