@@ -14,7 +14,7 @@ asked     the boot partition it wrote is started, with macOS having asked for an
           fetches it and updates macOS without another question
 online    the same with the installer chosen by its key, and a newer version of macOS itself
 restore   from the start page again; there Android gets everything back
-install-single, look-single, restore-single   the same with 0 GB for Android: macOS has everything, and Android's partition comes back at the end
+install-single, look-single, restore-single   the same with 0 GB for Android: macOS has everything, Android's boot image is kept for charging, and Android comes back at the end
 --memory and --panel are the virtual tablet's; other than 12 and csot it is one that contributors adapted, and INSTALLER needs a build for it.
 The system is a small one; Apple's kernel, the payload and the boot image are the real ones, so this takes several minutes.
 HOST_UI is the interface built for this computer (installer/ui/Makefile), which tells where a word is on a page."""
@@ -522,9 +522,10 @@ def look(args, work, other=False, single=False):
         image = file.read(start_image.PARTITION)
     present = bootimage.Present(image)
     if single:
-        expect(present.android is None and not start_image.read(image).get('android'), 'the single-system boot image still has Android')
+        expect(present.about.get('charger_only') is True, 'the single-system boot image does not say that Android is for charging only')
     else:
-        expect(start_image.android_boot(image) == android, "Android's boot image cannot be given back")
+        expect('charger_only' not in present.about, 'the boot image says that Android is for charging only')
+    expect(start_image.android_boot(image) == android, "Android's boot image cannot be given back")
     got, number = present.volume()
     got_size, got_pages = seed.pages_of(got)
     expect(got_size == size, 'the boot image has a seed for another data size')
@@ -685,29 +686,6 @@ def restore(args, work):
     print("PASS: the boot image's own installer started from the start page and gave Android everything back")
 
 
-def restore_single(args, work):
-    """Where macOS has everything there is no Android to start: its partition comes back as it was, the boot partition stays, and Fastboot is next."""
-    before = (work / 'boot-unit.img').read_bytes()
-    tablet = from_start_page(args, work, {})
-    try:
-        page = tablet.wait('你想做什么', 240)
-        expect([item['title'] for item in page['items']] == ['检查更新', '把空间还给安卓', '重新启动或关机'], f'the choices are {page["items"]}')
-        tablet.picture('9-single')
-        tablet.tap('把空间还给安卓')
-        tablet.wait('最后确认')
-        tablet.picture('9-single-confirm')
-        tablet.tap('清空并把空间还给安卓')
-        tablet.wait('空间还给安卓了', 300)
-        tablet.tap('进入 Fastboot')
-        tablet.end('bootloader')
-    finally:
-        tablet.stop()
-    storage = disk.Storage(work / 'ufs.img')
-    expect(storage.table.entries == (work / 'factory.gpt').read_bytes(), 'the partition table is not the first one again')
-    expect((work / 'boot-unit.img').read_bytes() == before, 'the boot partition was written')
-    print("PASS: a tablet with macOS alone got Android's partition back as it was")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('installer', type=Path)
@@ -729,7 +707,7 @@ def main():
         elif step in ('look', 'look-single'):
             look(args, args.work.resolve(), single=step == 'look-single')
         else:
-            {'fits': fits, 'asked': asked, 'online': online, 'restore': restore, 'restore-single': restore_single}[step](args, args.work.resolve())
+            {'fits': fits, 'asked': asked, 'online': online, 'restore': restore, 'restore-single': restore}[step](args, args.work.resolve())
 
 
 if __name__ == '__main__':

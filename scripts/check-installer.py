@@ -668,7 +668,7 @@ def given_back(folder):
     kept, setup.restart = setup.restart, ending
     make, setup.start_image.android_boot = setup.start_image.android_boot, lambda image: b'taken out of ' + image
     try:
-        for android, image, parts, there, how in ((16, b'start', {'keep': b''}, True, ''), (0, b'start', {'macos': b''}, False, 'bootloader'), (0, b'own', None, True, ''), (16, b'own', None, True, '')):
+        for android, image, parts, there, how in ((16, b'start', {'keep': b''}, True, ''), (0, b'start', {'macos': b''}, False, 'bootloader'), (0, b'start', {'keep': b''}, True, ''), (0, b'own', None, True, ''), (16, b'own', None, True, '')):
             factory(path)
             storage = disk.Storage(path)
             before = storage.table.entries
@@ -689,6 +689,17 @@ def given_back(folder):
             expect(not any((folder / 'userdata').read_bytes()[:5000]) and not any((folder / 'metadata').read_bytes()[:5000]), 'the old data are still there')
     finally:
         setup.restart, setup.start_image.android_boot = kept, make
+    # What a boot image says about Android: with 0 GB for it, and also where such an installation went on later, it is for charging only.
+    made, kept_build, kept_ready = [], setup.bootimage.build, setup.INITRD
+    setup.bootimage.build, setup.INITRD = lambda *args, charger_only=False: made.append((args[4], charger_only)), folder / 'none'
+    try:
+        for userdata, android in ((b'u', b'x'), (None, b'x'), (None, None), (b'u', None)):
+            tablet = type('', (), dict(model=type('', (), dict(touch=0)), present=type('', (), dict(android=android)), storage=type('', (), dict(userdata=userdata))))
+            pack = type('', (), dict(info={'kernelcache': {'size': 1}}, volume=lambda *_: None))()
+            setup.Installer(Ui(), tablet, pack).boot_image(b'', 0, None)
+    finally:
+        setup.bootimage.build, setup.INITRD = kept_build, kept_ready
+    expect(made == [(b'x', False), (b'x', True), (None, False), (None, False)], f'the boot images were made with {made}')
     print("PASS: Android's storage comes back with and without its boot image, also after an installation that stopped")
 
 
